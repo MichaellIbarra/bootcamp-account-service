@@ -1,0 +1,799 @@
+openapi: 3.0.3
+info:
+  title: Account Service API
+  description: |
+    Cuentas de ahorro, corriente y plazo fijo; saldos; depósitos, retiros,
+    movimientos y comisiones.
+
+    Contiene dos agregados que comparten frontera transaccional: `account` y
+    `transaction`. El saldo y el movimiento se escriben en la misma operación,
+    por eso viven juntos y no hay saga por cada depósito.
+
+    Reglas de negocio aplicadas: RN-10 a RN-31, más RN-100 y RN-101 de reportes.
+
+    Los endpoints `/debits`, `/credits` y `/transfers/execute` son internos: los
+    usan card-service, transfer-service y yanki-service, y están protegidos con el
+    rol `ROLE_SYSTEM`. El gateway no los expone al público.
+  version: 1.0.0
+  contact:
+    name: Equipo Banco
+servers:
+  - url: http://localhost:8082/api/v1
+    description: Local directo
+  - url: http://localhost:8080/api/v1
+    description: A través del API Gateway
+
+tags:
+  - name: accounts
+    description: Cuentas bancarias, apertura, saldo y cierre
+  - name: transactions
+    description: Depósitos, retiros, movimientos internos y comisiones
+
+security:
+  - bearerAuth: []
+
+paths:
+
+  # ==========================================================================
+  # Agregado: account
+  # ==========================================================================
+
+  /accounts:
+    post:
+      tags: [accounts]
+      summary: Abre una cuenta bancaria
+      description: |
+        RN-10 cliente personal: máximo una de ahorro, una corriente y una de plazo fijo.
+        RN-11 cliente empresarial: sin ahorro ni plazo fijo, múltiples corrientes.
+        RN-12 toda cuenta empresarial requiere al menos un titular.
+        RN-13 un cliente con deuda vencida no puede abrir productos (consulta a credit-service).
+        RN-14/RN-15 VIP y PYME quedan exentos de comisión de mantenimiento.
+        RN-18 PLAZO_FIJO exige `movementDayOfMonth`.
+      operationId: openAccount
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpenAccountRequest'
+      responses:
+        '201':
+          description: Cuenta creada
+          headers:
+            Location:
+              schema: { type: string }
+              description: URI de la cuenta creada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    get:
+      tags: [accounts]
+      summary: Lista cuentas con filtros
+      operationId: listAccounts
+      parameters:
+        - name: customerId
+          in: query
+          schema: { type: string }
+        - name: type
+          in: query
+          schema: { $ref: '#/components/schemas/AccountType' }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/AccountStatus' }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+      responses:
+        '200':
+          description: Página de cuentas
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageResponse'
+                  - type: object
+                    properties:
+                      content:
+                        type: array
+                        items: { $ref: '#/components/schemas/AccountResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /accounts-by-number/{accountNumber}:
+    get:
+      tags: [accounts]
+      summary: Obtiene una cuenta por número visible
+      description: Resolución interna usada por transfer-service para validar el destino.
+      operationId: getAccountByNumber
+      parameters:
+        - name: accountNumber
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: Cuenta encontrada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /accounts/{accountId}:
+    get:
+      tags: [accounts]
+      summary: Obtiene una cuenta por id
+      operationId: getAccount
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+      responses:
+        '200':
+          description: Cuenta encontrada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [accounts]
+      summary: Cierra una cuenta
+      description: Cierre lógico (`status = CLOSED`). Una cuenta con saldo distinto de cero se rechaza con 409.
+      operationId: closeAccount
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+      responses:
+        '204':
+          description: Cuenta cerrada
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /accounts/{accountId}/balance:
+    get:
+      tags: [accounts]
+      summary: Consulta el saldo disponible
+      description: RN-20 el saldo es autoritativo aquí; ningún otro servicio lo escribe.
+      operationId: getBalance
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+      responses:
+        '200':
+          description: Saldo actual
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BalanceResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /accounts/{accountId}/reports/daily-average:
+    get:
+      tags: [accounts]
+      summary: Saldo promedio diario del mes
+      description: |
+        RN-100 promedio diario del mes indicado, resuelto con agregación de Mongo.
+        Es el insumo del evento `banco.account.monthly-average.v1` que alimenta la
+        elegibilidad VIP en customer-service.
+      operationId: getDailyAverageReport
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - name: month
+          in: query
+          required: true
+          description: Mes en formato YYYY-MM.
+          schema: { type: string, pattern: '^\d{4}-\d{2}$', example: '2026-08' }
+      responses:
+        '200':
+          description: Promedio diario del periodo
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DailyAverageResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ==========================================================================
+  # Agregado: transaction
+  # ==========================================================================
+
+  /accounts/{accountId}/deposits:
+    post:
+      tags: [transactions]
+      summary: Registra un depósito
+      description: |
+        RN-27/RN-28 pasado el número de movimientos libres del mes se cobra comisión,
+        registrada como un movimiento `COMISION` en la misma operación.
+        RN-29 requiere `Idempotency-Key`: un reintento con la misma llave devuelve el
+        mismo resultado y no duplica el movimiento.
+        RN-31 se admite depósito de terceros: solo se valida que la cuenta exista y esté activa.
+      operationId: deposit
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MovementRequest'
+      responses:
+        '201':
+          description: Depósito registrado
+          headers:
+            Location:
+              schema: { type: string }
+              description: URI del movimiento creado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TransactionResultResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /accounts/{accountId}/withdrawals:
+    post:
+      tags: [transactions]
+      summary: Registra un retiro
+      description: |
+        RN-19 un retiro que dejaría el saldo negativo se rechaza con 422 y código BNK-1002.
+        RN-16 la cuenta de ahorro tiene límite de movimientos mensuales.
+        RN-18 la cuenta a plazo fijo solo admite un movimiento, y solo el día configurado.
+        RN-27/RN-28 comisión por movimiento adicional. RN-29 requiere `Idempotency-Key`.
+      operationId: withdraw
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MovementRequest'
+      responses:
+        '201':
+          description: Retiro registrado
+          headers:
+            Location:
+              schema: { type: string }
+              description: URI del movimiento creado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TransactionResultResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /accounts/{accountId}/debits:
+    post:
+      tags: [transactions]
+      summary: Débito interno (uso de card, transfer y yanki)
+      description: |
+        Endpoint interno protegido con `ROLE_SYSTEM`; no se expone al público por el gateway.
+        Aplica RN-19 igual que un retiro, pero el tipo de movimiento lo determina el
+        servicio llamante (`CONSUMO_DEBITO`, `TRANSFERENCIA_ENVIADA`, `PAGO`).
+      operationId: debitAccount
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InternalMovementRequest'
+      responses:
+        '201':
+          description: Débito aplicado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TransactionResultResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /accounts/{accountId}/credits:
+    post:
+      tags: [transactions]
+      summary: Abono interno (uso de transfer y yanki)
+      description: |
+        Endpoint interno protegido con `ROLE_SYSTEM`. Acredita saldo y registra el
+        movimiento correspondiente (`TRANSFERENCIA_RECIBIDA` normalmente).
+      operationId: creditAccount
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InternalMovementRequest'
+      responses:
+        '201':
+          description: Abono aplicado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TransactionResultResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /accounts/transfers/execute:
+    post:
+      tags: [transactions]
+      summary: Doble asiento atómico origen → destino
+      description: |
+        RN-84 el débito y el abono se ejecutan en una sola operación del lado dueño del
+        saldo. transfer-service orquesta y guarda el estado, pero no toca saldos.
+        Endpoint interno protegido con `ROLE_SYSTEM`.
+      operationId: executeTransfer
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecuteTransferRequest'
+      responses:
+        '201':
+          description: Doble asiento aplicado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExecuteTransferResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /accounts/{accountId}/transactions:
+    get:
+      tags: [transactions]
+      summary: Lista los movimientos de una cuenta
+      description: RN-26 los movimientos son inmutables; un error se corrige con un reverso.
+      operationId: listTransactions
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+      responses:
+        '200':
+          description: Página de movimientos
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageResponse'
+                  - type: object
+                    properties:
+                      content:
+                        type: array
+                        items: { $ref: '#/components/schemas/TransactionResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /accounts/{accountId}/transactions/last:
+    get:
+      tags: [transactions]
+      summary: Últimos movimientos de una cuenta
+      description: Ordenados descendente por fecha. Por defecto 10.
+      operationId: listLastTransactions
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 10 }
+      responses:
+        '200':
+          description: Movimientos más recientes
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/TransactionResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /accounts/reports/commissions:
+    get:
+      tags: [transactions]
+      summary: Comisiones cobradas en un rango de fechas
+      description: RN-101/RN-105 resuelto con agregación de Mongo, nunca cargando la colección en memoria.
+      operationId: getCommissionsReport
+      parameters:
+        - name: customerId
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+      responses:
+        '200':
+          description: Página de comisiones agrupadas por cuenta
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageResponse'
+                  - type: object
+                    properties:
+                      content:
+                        type: array
+                        items: { $ref: '#/components/schemas/CommissionReportItem' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+components:
+
+  # ------------------------------------------------------- parámetros comunes
+  parameters:
+    CorrelationId:
+      name: X-Correlation-Id
+      in: header
+      required: false
+      description: Identificador de traza. Si no se envía, el gateway lo genera.
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Llave única de la operación. Un reintento con la misma llave no duplica el efecto.
+      schema: { type: string, format: uuid }
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 0, default: 0 }
+    Size:
+      name: size
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    # ------------------------------------------------- propios de este servicio
+    AccountId:
+      name: accountId
+      in: path
+      required: true
+      schema: { type: string }
+    From:
+      name: from
+      in: query
+      description: Inicio del rango, inclusivo (ISO-8601 UTC).
+      schema: { type: string, format: date-time }
+    To:
+      name: to
+      in: query
+      description: Fin del rango, exclusivo (ISO-8601 UTC).
+      schema: { type: string, format: date-time }
+
+  # ------------------------------------------------------ respuestas comunes
+  responses:
+    BadRequest:
+      description: Solicitud inválida
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    Unauthorized:
+      description: No autenticado
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    Forbidden:
+      description: Sin permisos sobre el recurso
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    NotFound:
+      description: Recurso no encontrado
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    Conflict:
+      description: Conflicto de estado o duplicado
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    UnprocessableEntity:
+      description: Regla de negocio incumplida
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    ServiceUnavailable:
+      description: Dependencia no disponible
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+
+  # ---------------------------------------------------------------- esquemas
+  schemas:
+
+    # ------------------------------------------------- comunes a todo el banco
+    ApiError:
+      type: object
+      required: [type, title, status, code, timestamp]
+      properties:
+        type: { type: string, example: 'https://api.banco.com/errors/BNK-1001' }
+        title: { type: string, example: 'Regla de negocio incumplida' }
+        status: { type: integer, example: 422 }
+        detail: { type: string, example: 'El cliente tiene deuda vencida' }
+        instance: { type: string, example: '/api/v1/accounts' }
+        code: { type: string, example: 'BNK-1001' }
+        rule: { type: string, example: 'RN-13' }
+        correlationId: { type: string, format: uuid }
+        timestamp: { type: string, format: date-time }
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              field: { type: string }
+              message: { type: string }
+
+    PageResponse:
+      type: object
+      required: [content, page, size, totalElements, totalPages]
+      properties:
+        content: { type: array, items: {} }
+        page: { type: integer, example: 0 }
+        size: { type: integer, example: 20 }
+        totalElements: { type: integer, format: int64, example: 137 }
+        totalPages: { type: integer, example: 7 }
+
+    Money:
+      type: string
+      description: Importe decimal con dos decimales, como cadena para no perder precisión.
+      pattern: '^-?\d+\.\d{2}$'
+      example: '1250.50'
+
+    Party:
+      type: object
+      description: Titular o firmante autorizado de una cuenta empresarial.
+      required: [documentType, documentNumber, fullName]
+      properties:
+        documentType: { type: string, enum: [DNI, CE, PASAPORTE, RUC] }
+        documentNumber: { type: string, example: '45678912' }
+        fullName: { type: string, example: 'Ana Rojas' }
+
+    # ------------------------------------------------------ agregado: account
+    AccountType:
+      type: string
+      enum: [AHORRO, CORRIENTE, PLAZO_FIJO]
+
+    AccountStatus:
+      type: string
+      enum: [ACTIVE, BLOCKED, CLOSED]
+
+    OpenAccountRequest:
+      type: object
+      required: [customerId, accountType, currency]
+      properties:
+        customerId:
+          type: string
+          description: Identificador del cliente. No es el número de documento.
+          example: '664fa1c0e3b2a91c4d5e6f70'
+        accountType: { $ref: '#/components/schemas/AccountType' }
+        currency: { type: string, enum: [PEN, USD], default: PEN }
+        initialDeposit:
+          allOf:
+            - $ref: '#/components/schemas/Money'
+          description: Monto mínimo de apertura, puede ser cero según el tipo de cuenta.
+        movementDayOfMonth:
+          type: integer
+          minimum: 1
+          maximum: 28
+          description: Obligatorio para PLAZO_FIJO (RN-18).
+        holders:
+          type: array
+          description: RN-12 obligatorio y no vacío para cliente empresarial.
+          items: { $ref: '#/components/schemas/Party' }
+        signers:
+          type: array
+          description: RN-12 opcional.
+          items: { $ref: '#/components/schemas/Party' }
+
+    AccountResponse:
+      type: object
+      required: [id, accountNumber, customerId, accountType, currency, balance, status, openedAt]
+      properties:
+        id: { type: string }
+        accountNumber: { type: string, example: '0011-0234-0100123456' }
+        customerId: { type: string }
+        accountType: { $ref: '#/components/schemas/AccountType' }
+        currency: { type: string, example: PEN }
+        balance: { $ref: '#/components/schemas/Money' }
+        maintenanceFee:
+          allOf:
+            - $ref: '#/components/schemas/Money'
+          description: RN-14/RN-15 queda en 0.00 para perfiles VIP y PYME.
+        maxMonthlyMovements:
+          type: integer
+          nullable: true
+          description: RN-16 null significa sin límite (cuenta corriente).
+        freeMovementsRemaining:
+          type: integer
+          description: RN-27 movimientos que aún no generan comisión este mes.
+        movementDayOfMonth: { type: integer, nullable: true }
+        holders:
+          type: array
+          items: { $ref: '#/components/schemas/Party' }
+        signers:
+          type: array
+          items: { $ref: '#/components/schemas/Party' }
+        status: { $ref: '#/components/schemas/AccountStatus' }
+        openedAt: { type: string, format: date-time }
+
+    BalanceResponse:
+      type: object
+      required: [accountId, balance, currency, asOf]
+      properties:
+        accountId: { type: string }
+        accountNumber: { type: string, example: '0011-0234-0100123456' }
+        balance: { $ref: '#/components/schemas/Money' }
+        currency: { type: string, example: PEN }
+        asOf: { type: string, format: date-time }
+
+    DailyAverageResponse:
+      type: object
+      required: [accountId, month, dailyAverage, currency]
+      properties:
+        accountId: { type: string }
+        month: { type: string, example: '2026-08' }
+        dailyAverage: { $ref: '#/components/schemas/Money' }
+        currency: { type: string, example: PEN }
+        daysConsidered: { type: integer, example: 31 }
+
+    # -------------------------------------------------- agregado: transaction
+    TransactionType:
+      type: string
+      description: RN-25 catálogo cerrado de tipos de movimiento.
+      enum:
+        - DEPOSITO
+        - RETIRO
+        - TRANSFERENCIA_ENVIADA
+        - TRANSFERENCIA_RECIBIDA
+        - PAGO
+        - COMISION
+        - CONSUMO_DEBITO
+
+    MovementRequest:
+      type: object
+      required: [amount]
+      properties:
+        amount:
+          allOf:
+            - $ref: '#/components/schemas/Money'
+          description: Debe ser mayor que cero.
+        currency: { type: string, enum: [PEN, USD], default: PEN }
+        description: { type: string, maxLength: 140, example: 'Depósito en ventanilla' }
+
+    InternalMovementRequest:
+      type: object
+      description: Solicitud emitida por otro microservicio del banco (ROLE_SYSTEM).
+      required: [amount, transactionType, originService]
+      properties:
+        amount:
+          allOf:
+            - $ref: '#/components/schemas/Money'
+          description: Debe ser mayor que cero.
+        currency: { type: string, enum: [PEN, USD], default: PEN }
+        transactionType: { $ref: '#/components/schemas/TransactionType' }
+        originService:
+          type: string
+          description: Servicio que origina el movimiento, para trazabilidad.
+          example: 'card-service'
+        externalReference:
+          type: string
+          description: Id de la operación en el servicio origen (tarjeta, transferencia, monedero).
+          example: 'trf_664fa1c0e3b2a91c4d5e6f70'
+        description: { type: string, maxLength: 140 }
+
+    TransactionResponse:
+      type: object
+      required: [id, accountId, transactionType, amount, currency, balanceAfter, createdAt]
+      properties:
+        id: { type: string }
+        accountId: { type: string }
+        transactionType: { $ref: '#/components/schemas/TransactionType' }
+        amount: { $ref: '#/components/schemas/Money' }
+        currency: { type: string, example: PEN }
+        balanceAfter:
+          allOf:
+            - $ref: '#/components/schemas/Money'
+          description: Saldo de la cuenta después de aplicar este movimiento.
+        description: { type: string }
+        originService: { type: string }
+        externalReference: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    TransactionResultResponse:
+      type: object
+      description: |
+        Resultado de una operación de dinero. Cuando la operación generó comisión
+        (RN-27/RN-28), `commission` trae el movimiento `COMISION` asociado, registrado
+        en la misma operación.
+      required: [transaction, balanceAfter]
+      properties:
+        transaction: { $ref: '#/components/schemas/TransactionResponse' }
+        commission:
+          allOf:
+            - $ref: '#/components/schemas/TransactionResponse'
+          description: Movimiento de comisión, ausente si la operación fue libre de comisión.
+        balanceAfter:
+          allOf:
+            - $ref: '#/components/schemas/Money'
+          description: Saldo final ya descontada la comisión.
+
+    ExecuteTransferRequest:
+      type: object
+      required: [sourceAccountId, targetAccountId, amount]
+      properties:
+        sourceAccountId: { type: string }
+        targetAccountId: { type: string }
+        amount:
+          allOf:
+            - $ref: '#/components/schemas/Money'
+          description: RN-83 mayor que cero y sujeto a RN-19 en la cuenta origen.
+        currency: { type: string, enum: [PEN, USD], default: PEN }
+        transferId:
+          type: string
+          description: Id de la transferencia en transfer-service, para trazabilidad.
+        description: { type: string, maxLength: 140 }
+
+    ExecuteTransferResponse:
+      type: object
+      required: [sourceTransaction, targetTransaction]
+      properties:
+        sourceTransaction: { $ref: '#/components/schemas/TransactionResponse' }
+        targetTransaction: { $ref: '#/components/schemas/TransactionResponse' }
+        commission:
+          allOf:
+            - $ref: '#/components/schemas/TransactionResponse'
+          description: Comisión cobrada a la cuenta origen, si corresponde.
+
+    CommissionReportItem:
+      type: object
+      required: [accountId, accountType, totalCommission, movementCount, currency]
+      properties:
+        accountId: { type: string }
+        accountNumber: { type: string, example: '0011-0234-0100123456' }
+        customerId: { type: string }
+        accountType: { $ref: '#/components/schemas/AccountType' }
+        totalCommission: { $ref: '#/components/schemas/Money' }
+        movementCount: { type: integer, format: int64, example: 12 }
+        currency: { type: string, example: PEN }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT

@@ -1,0 +1,15 @@
+spring:
+  application:
+    name: account-service
+
+  config:
+    import: ${CONFIG_IMPORT:optional:configserver:http://localhost:8888}
+
+  cloud:
+    config:
+      name: ${spring.application.name},banco-rules
+      fail-fast: false
+      retry:
+        max-attempts: 6
+        initial-interval: 1000
+        multiplier: 1.5
